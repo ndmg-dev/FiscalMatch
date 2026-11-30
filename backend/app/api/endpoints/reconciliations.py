@@ -134,9 +134,36 @@ def run_reconciliation(empresa_id: str, periodo: str, sync_sieg: bool = False, d
     return {"message": "Conciliação executada com sucesso", "total_registros": len(results), "warning": warning}
 
 def get_faltantes_stream(empresa_id: str, db: Session):
-    """Stream de todas as notas FALTANTE (XML sem SPED) de todos os períodos
-    já conciliados da empresa, ordenadas por período (mais recente primeiro)."""
+    """Notas realmente NÃO escrituradas, consolidadas de todos os períodos.
+
+    A conciliação é mensal: ela compara o XML apenas com o SPED daquele mês.
+    Assim, uma nota emitida em janeiro mas escriturada no SPED de fevereiro
+    fica marcada como FALTANTE em janeiro. Para o relatório consolidado isso
+    seria um falso positivo. Aqui fazemos a releitura GLOBAL: partimos dos
+    FALTANTE, mas descartamos os que foram escriturados em QUALQUER mês do
+    SPED (casados por chave) ou que a conciliação já casou (OK) em algum
+    período. Sobra só o que de fato não foi escriturado em nenhum mês."""
     from app.models.xml import DocumentoXML
+    from app.models.sped import DocumentoSped
+    from sqlalchemy import exists, and_
+    from sqlalchemy.orm import aliased
+
+    # Nota escriturada em QUALQUER período (SPED não cancelado), casada por chave.
+    escriturada_no_sped = exists().where(and_(
+        DocumentoSped.empresa_id == empresa_id,
+        DocumentoSped.chave_nfe == DocumentoXML.chave_nfe,
+        DocumentoSped.chave_nfe.isnot(None),
+        ~DocumentoSped.cod_sit.in_(('02', '03', '04', '05')),
+    ))
+
+    # Mesma nota (XML) já conciliada com sucesso em algum período — cobre
+    # também os matches por composto (modelo/série/número/CNPJ) que a
+    # conciliação resolveu quando o SPED não trazia a chave.
+    conc_ok = aliased(Conciliacao)
+    ja_conciliada = exists().where(and_(
+        conc_ok.documento_fiscal_id == Conciliacao.documento_fiscal_id,
+        conc_ok.status != "FALTANTE",
+    ))
 
     query = db.query(
         Conciliacao.periodo, Conciliacao.observacao,
@@ -148,11 +175,19 @@ def get_faltantes_stream(empresa_id: str, db: Session):
         .join(DocumentoXML, Conciliacao.documento_fiscal_id == DocumentoXML.id)\
         .filter(
             Conciliacao.empresa_id == empresa_id,
-            Conciliacao.status == "FALTANTE"
+            Conciliacao.status == "FALTANTE",
+            ~escriturada_no_sped,
+            ~ja_conciliada,
         )\
         .order_by(Conciliacao.periodo.desc(), DocumentoXML.data_emissao.desc())
 
+    seen = set()
     for row in query.yield_per(2000):
+        # Dedup: a mesma nota não deve aparecer mais de uma vez no consolidado.
+        dedup_key = row.chave_nfe or f"{row.modelo}-{row.serie}-{row.numero}-{row.cnpj_emitente}"
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
         yield {
             "periodo": row.periodo,
             "chave_nfe": row.chave_nfe,
@@ -308,7 +343,7 @@ def export_faltantes_pdf(empresa_id: str, background_tasks: BackgroundTasks, db:
     elements = [
         Paragraph("Relatório de Notas Faltantes", title_style),
         Paragraph(f"{empresa.razao_social} &nbsp;·&nbsp; CNPJ {empresa.cnpj}" + (f" &nbsp;·&nbsp; {empresa.uf}" if empresa.uf else ""), sub_style),
-        Paragraph("Notas com XML na base, porém não encontradas no SPED (todos os períodos conciliados).", sub_style),
+        Paragraph("Notas com XML na base que não foram escrituradas em nenhum mês do SPED (releitura de todos os períodos conciliados).", sub_style),
         Paragraph(f"Gerado em {datetime.now().strftime('%d/%m/%Y às %H:%M')} &nbsp;·&nbsp; <b>{total_count}</b> nota(s) &nbsp;·&nbsp; Valor total: <b>{_fmt_brl(total_valor)}</b>", sub_style),
         Spacer(1, 6 * mm),
     ]
