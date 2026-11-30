@@ -66,7 +66,9 @@ export default function ReconciliationReportPage() {
       row.data_emissao || '-',
       formatBRL(row.valor_xml),
       formatBRL(row.valor_sped),
-      row.observacao || ''
+      row.escriturada_fora_periodo
+        ? `${row.observacao || ''} [Escriturada fora do período: ${row.escriturada_fora_periodo}]`.trim()
+        : (row.observacao || '')
     ])
 
     autoTable(doc, {
@@ -227,6 +229,11 @@ export default function ReconciliationReportPage() {
                           {row.status === 'FALTANTE' ? 'Não encontrado no SPED' : row.status}
                         </span>
                       </div>
+                      {row.escriturada_fora_periodo && (
+                        <div className="mt-1 ml-6 inline-flex items-center gap-1 text-[11px] font-medium text-amber-400 bg-amber-400/10 border border-amber-400/30 px-2 py-0.5 rounded whitespace-nowrap" title="A nota não está no SPED deste mês, mas foi escriturada em outro período (lançamento extemporâneo).">
+                          Escriturada fora do período: {row.escriturada_fora_periodo}
+                        </div>
+                      )}
                     </td>
                     <td className="font-mono text-xs text-[var(--foreground-muted)]">
                       {row.chave_nfe || '-'}

@@ -387,11 +387,36 @@ def export_faltantes_pdf(empresa_id: str, background_tasks: BackgroundTasks, db:
         media_type="application/pdf",
     )
 
+def _escrituracao_outros_periodos(db: Session, empresa_id: str, periodo: str, chaves):
+    """Para as chaves informadas, retorna {chave: "2026-02, 2026-03"} com os
+    períodos do SPED (diferentes de `periodo`, não cancelados) em que a nota
+    foi de fato escriturada. Serve para sinalizar lançamentos extemporâneos
+    (nota faltante no mês de emissão, porém escriturada em outro mês)."""
+    from app.models.sped import DocumentoSped, ArquivoSped
+    chaves = [c for c in set(chaves) if c]
+    if not chaves:
+        return {}
+    mapa = {}
+    CHUNK = 1000
+    for i in range(0, len(chaves), CHUNK):
+        sub = chaves[i:i + CHUNK]
+        rows = db.query(DocumentoSped.chave_nfe, ArquivoSped.periodo)\
+            .join(ArquivoSped, DocumentoSped.arquivo_sped_id == ArquivoSped.id)\
+            .filter(
+                DocumentoSped.empresa_id == empresa_id,
+                DocumentoSped.chave_nfe.in_(sub),
+                ArquivoSped.periodo != periodo,
+                ~DocumentoSped.cod_sit.in_(('02', '03', '04', '05')),
+            ).distinct().all()
+        for chave, per in rows:
+            mapa.setdefault(chave, set()).add(per)
+    return {k: ", ".join(sorted(v)) for k, v in mapa.items()}
+
 @router.get("/{empresa_id}/{periodo}/relatorio")
 def get_relatorio(empresa_id: str, periodo: str, status: str = None, limit: int = None, db: Session = Depends(get_db)):
     from app.models.xml import DocumentoXML
     from app.models.sped import DocumentoSped
-    
+
     query = db.query(Conciliacao, DocumentoXML, DocumentoSped)\
         .outerjoin(DocumentoXML, Conciliacao.documento_fiscal_id == DocumentoXML.id)\
         .outerjoin(DocumentoSped, Conciliacao.documento_sped_id == DocumentoSped.id)\
@@ -399,20 +424,26 @@ def get_relatorio(empresa_id: str, periodo: str, status: str = None, limit: int 
             Conciliacao.empresa_id == empresa_id,
             Conciliacao.periodo == periodo
         )
-        
+
     if status and status != 'ALL':
         query = query.filter(Conciliacao.status == status)
-        
+
     # Order by status, then created_at to have a consistent order
     query = query.order_by(Conciliacao.status.desc(), Conciliacao.created_at.desc())
-        
+
     if limit is not None:
         query = query.limit(limit)
-        
+
     records = query.all()
-    
+
+    # Para os faltantes, verifica se a nota foi escriturada em outro período.
+    faltante_chaves = [xml.chave_nfe for (r, xml, sped) in records
+                       if r.status == "FALTANTE" and xml and xml.chave_nfe]
+    fora_map = _escrituracao_outros_periodos(db, empresa_id, periodo, faltante_chaves)
+
     report = []
     for r, xml, sped in records:
+        fora = fora_map.get(xml.chave_nfe) if (r.status == "FALTANTE" and xml and xml.chave_nfe) else None
         report.append({
             "id": str(r.id),
             "status": r.status,
@@ -430,9 +461,10 @@ def get_relatorio(empresa_id: str, periodo: str, status: str = None, limit: int 
             "diferenca": r.diferencas_json,
             "situacao_nota": xml.situacao if xml else (sped.cod_sit if sped else None),
             "origem_documento": xml.origem if xml else None,
-            "observacao": r.observacao
+            "observacao": r.observacao,
+            "escriturada_fora_periodo": fora,
         })
-        
+
     return report
 
 @router.get("/{empresa_id}/{periodo}/exportar.xlsx")
@@ -453,7 +485,8 @@ def export_excel(empresa_id: str, periodo: str, background_tasks: BackgroundTask
         "Status da conciliação", "Chave da NF-e", "CNPJ emitente", "CNPJ destinatário",
         "Nome do participante", "Modelo", "Série", "Número", "Data de emissão",
         "Data de entrada/saída", "Valor no XML", "Valor no SPED", "Diferença",
-        "Situação da nota", "Origem do documento", "Observação do sistema"
+        "Situação da nota", "Origem do documento", "Observação do sistema",
+        "Escriturada fora do período"
     ]
     ws.append(headers)
     
@@ -481,7 +514,7 @@ def export_excel(empresa_id: str, periodo: str, background_tasks: BackgroundTask
             row.get("nome_participante"), row.get("modelo"), row.get("serie"), row.get("numero"),
             row.get("data_emissao"), row.get("data_entrada_saida"), valor_xml,
             valor_sped, diferenca, row.get("situacao_nota"),
-            row.get("origem_documento"), row.get("observacao")
+            row.get("origem_documento"), row.get("observacao"), row.get("escriturada_fora_periodo")
         ])
         
         # Formatar células da linha atual
@@ -541,7 +574,19 @@ def get_relatorio_stream(empresa_id: str, periodo: str, db: Session):
             Conciliacao.empresa_id == empresa_id,
             Conciliacao.periodo == periodo
         )
-        
+
+    # Sinalização de lançamento extemporâneo: para as notas faltantes do
+    # período, descobre se foram escrituradas em outro mês do SPED.
+    faltante_chaves = [c[0] for c in db.query(DocumentoXML.chave_nfe)
+                       .join(Conciliacao, Conciliacao.documento_fiscal_id == DocumentoXML.id)
+                       .filter(
+                           Conciliacao.empresa_id == empresa_id,
+                           Conciliacao.periodo == periodo,
+                           Conciliacao.status == "FALTANTE",
+                           DocumentoXML.chave_nfe.isnot(None),
+                       ).all()]
+    fora_map = _escrituracao_outros_periodos(db, empresa_id, periodo, faltante_chaves)
+
     for row in query.yield_per(2000):
         yield {
             "status": row.status,
@@ -559,7 +604,8 @@ def get_relatorio_stream(empresa_id: str, periodo: str, db: Session):
             "diferenca": row.diferencas_json,
             "situacao_nota": row.xml_situacao or row.sped_cod_sit,
             "origem_documento": row.xml_origem,
-            "observacao": row.observacao
+            "observacao": row.observacao,
+            "escriturada_fora_periodo": (fora_map.get(row.xml_chave_nfe) if row.status == "FALTANTE" else None),
         }
 
 @router.get("/{empresa_id}/{periodo}/exportar.csv")
@@ -572,7 +618,8 @@ def export_csv(empresa_id: str, periodo: str, db: Session = Depends(get_db)):
             "Status da conciliação", "Chave da NF-e", "CNPJ emitente", "CNPJ destinatário",
             "Nome do participante", "Modelo", "Série", "Número", "Data de emissão",
             "Data de entrada/saída", "Valor no XML", "Valor no SPED", "Diferença",
-            "Situação da nota", "Origem do documento", "Observação do sistema"
+            "Situação da nota", "Origem do documento", "Observação do sistema",
+            "Escriturada fora do período"
         ]
         writer = csv.DictWriter(output, fieldnames=headers)
         writer.writeheader()
@@ -602,6 +649,7 @@ def export_csv(empresa_id: str, periodo: str, db: Session = Depends(get_db)):
                 "Situação da nota": row.get("situacao_nota"),
                 "Origem do documento": row.get("origem_documento"),
                 "Observação do sistema": row.get("observacao"),
+                "Escriturada fora do período": row.get("escriturada_fora_periodo"),
             }
             writer.writerow(mapped_row)
             yield output.getvalue()
